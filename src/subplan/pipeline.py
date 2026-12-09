@@ -1,12 +1,18 @@
 """End to end wiring.
 
 ``build`` turns a batch of raw lines into the state every later call works
-against; ``plan`` answers one target request; ``summarize`` and ``text`` expose
-the run summary.
+against; ``plan`` answers one target request; ``summarize`` and ``text``
+expose the run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The build meter (supplied by the caller when build work is measured) bills
+one unit per manifest line examined and one per cue filed.  The state keeps
+a separate meter for request assembly so plan accounting never includes the
+intake/index work; callers read ``state["meter"].ops`` for the per-round
+request cost.
+
+A request that fails :func:`subplan.query.validate` returns
+``{"ok": False, "reason": ...}`` and is counted nowhere: no plan counter,
+no cache touch, no meter charge and no index mutation.
 """
 
 from __future__ import annotations
@@ -24,16 +30,11 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
     meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     for position, record in enumerate(records):
         record["id"] = position
     index_obj = index_mod.build(records, meter=meter)
+    rejected = sum(reasons.values())
     return {
         "capacity": capacity,
         "records": records,
@@ -41,9 +42,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
-            "reject_reasons": reasons,
+            "accepted": len(records),
+            "rejected": rejected,
+            "reject_reasons": dict(reasons),
             "plans": 0,
             "candidates": 0,
         },
@@ -51,7 +52,14 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def plan(state, spec):
-    """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one request; ``{"ok": bool, ...}``.
+
+    Malformed requests are rejected before any stage runs, so blocked
+    requests leave statistics, cache, meter and serialized index untouched.
+    """
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)

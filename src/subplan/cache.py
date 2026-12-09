@@ -1,12 +1,17 @@
 """Bounded store for assembled list results.
 
-The key of an entry is the box and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct lists cannot grow it without bound; the victim is the
-first key in sort order, which keeps a run reproducible while the popularity of
-lists is still unknown.
+The key of an entry is the full request identity ``(box, min_score, limit)``:
+all three decide the answer, so two requests that share a box and limit but
+differ in the score floor must never share a resident value.
 
-Values are handed back exactly as they were stored.
+When the store is full one resident is dropped so a burst of distinct lists
+cannot grow it without bound; the victim is the first key in sorted order,
+which keeps a run reproducible while the popularity of lists is still
+unknown.  A capacity of zero disables the store entirely: every request is
+assembled fresh and no resident is ever reported.
+
+Values are handed back exactly as they were stored; callers must not mutate
+them (the query stage treats cached lists as immutable).
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ class Cache:
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("box"), spec.get("limit"))
+        return (spec.get("box"), spec.get("min_score"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -35,7 +40,12 @@ class Cache:
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
+        if key in self._data:
+            self._data[key] = value
+            return
+        if self.capacity <= 0:
+            return
+        if len(self._data) >= self.capacity:
             victims = sorted(self._data)
             self._data.pop(victims[0])
         self._data[key] = value
